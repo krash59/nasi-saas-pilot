@@ -9,7 +9,8 @@ vi.mock("@/lib/tenant/customer", () => ({ requireCustomer: async () => ({ ...ide
 import { POST as intakePost, GET as intakeGet } from "@/app/api/projects/[projectId]/intake/route";
 import { POST as messagePost, PATCH as messagePatch } from "@/app/api/projects/[projectId]/design/messages/route";
 import { POST as summaryPost } from "@/app/api/projects/[projectId]/design/summary/route";
-import { getDirDraft } from "@/lib/design/dir-repository";
+import { getDirDraft, getDirReview } from "@/lib/design/dir-repository";
+import { POST as dirApprovePost } from "@/app/api/projects/[projectId]/dir/approve/route";
 import { QUESTIONS } from "@/lib/intake/protocol";
 import { closePgPools } from "@/lib/db/pg-sql";
 import { reviseDesign, listDesignVersions } from "@/lib/design/versions";
@@ -26,14 +27,17 @@ const ANSWERS: Record<string, string> = {
   q05_out_of_scope: "* No auto-sending\n* No refunds", q06_tech_stack: "Python (FastAPI)", q07_integrations: "Helpdesk, Slack, Google Sheets",
   q08_data: "Log timestamp, category, urgency, sentiment", q09_privacy: "Ticket data must not train public models",
   q10_limits: "Prototype in 2-3 weeks", q11_open_questions: "* Live order status?\n* One model or two?",
+  q02a_current_process: "Agents read and tag every ticket by hand", q03a_permissions: "Agents tag; team leads change routing",
+  q04a_outcome_criteria: "Tagging time halves", q08a_scale: "About 2,000 tickets a day",
 };
 
 async function intake(p: string, body: unknown) {
   const r = await intakePost(post(body), ctx(p));
   return { status: r.status, json: await r.json() };
 }
-async function walk(p: string) {
+async function walk(p: string, none: string[] = []) {
   for (const q of QUESTIONS) {
+    if (none.includes(q.id)) { expect((await intake(p, { action: "none", question_id: q.id })).status).toBe(200); continue; }
     const r = await messagePost(post({ message: ANSWERS[q.id], question_id: q.id }), ctx(p));
     expect(r.status).toBe(200);
     expect((await intake(p, { action: "next", question_id: q.id })).status).toBe(200);
@@ -78,6 +82,34 @@ describe.skipIf(!url)("Intake v3 (real PostgreSQL, app role, RLS)", () => {
     expect(by.decisions).toContain("Decision: We decided: Live order status?");
     const ev = await admin.query("SELECT DISTINCT actor FROM intake_events");
     expect(ev.rows).toEqual([{ actor: "customer" }]);
+  });
+
+  it("WP-03: the new answers are DIR sections; approval needs the fingerprint and a passing smoke test", async () => {
+    await walk(P1);
+    expect((await summaryPost(post({ action: "approve" }), ctx(P1))).status).toBe(200);
+    const rv = await getDirReview(P1);
+    const by = Object.fromEntries(rv!.draft.content.sections.map((s) => [s.key, s.content]));
+    expect([by.current_process, by.permissions, by.outcome_criteria, by.scale]).toEqual(
+      [ANSWERS.q02a_current_process, ANSWERS.q03a_permissions, ANSWERS.q04a_outcome_criteria, ANSWERS.q08a_scale]);
+    expect(rv!.smoke.pass).toBe(true);
+    const bad = await dirApprovePost(post({ confirmed: true, reviewedContent: rv!.draft.content, reviewedSha256: "0".repeat(64) }), ctx(P1));
+    expect(bad.status).toBe(409);
+    const ok = await dirApprovePost(post({ confirmed: true, reviewedContent: rv!.draft.content, reviewedSha256: rv!.sha256 }), ctx(P1));
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).draft.status).toBe("approved");
+  });
+
+  it("WP-03 / AT-V2-02: a DIR whose permissions answer is only None is refused, naming the item and question", async () => {
+    await walk(P1, ["q03a_permissions"]);
+    expect((await summaryPost(post({ action: "approve" }), ctx(P1))).status).toBe(200); // the summary gate allows None
+    const rv = await getDirReview(P1);
+    expect(rv!.smoke.pass).toBe(false);
+    const r = await dirApprovePost(post({ confirmed: true, reviewedContent: rv!.draft.content, reviewedSha256: rv!.sha256 }), ctx(P1));
+    expect(r.status).toBe(409);
+    const j = await r.json();
+    expect(j.error).toBe("DIR_SMOKE_TEST_FAILED");
+    expect(j.smoke.rules.find((x: { id: string }) => x.id === "SM02").failing).toEqual([{ ref: "permissions", question_id: "q03a_permissions", fix: expect.stringContaining("Permissions") }]);
+    expect((await getDirDraft(P1) as { status: string }).status).toBe("AI_DRAFT");
   });
 
   it("C14/I1: two projects with the same inputs give byte-identical DIR content", async () => {

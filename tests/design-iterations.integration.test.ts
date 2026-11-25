@@ -7,7 +7,11 @@ import {resolve} from 'node:path';
 const identity=vi.hoisted(()=>({id:'00000000-0000-4000-8000-000000000001',clerk_user_id:'test_a'}));
 vi.mock('@/lib/tenant/customer',()=>({requireCustomer:async()=>({...identity})}));
 import {appendDesignMessage,approveDesignSummary,confirmSummaryField,getSummaryFields,historyForAssistant,listDesignMessages,reviseDesignMessage} from '@/lib/design/repository';
-import {approveDirDraft,generateDirDraft,getDirDraft} from '@/lib/design/dir-repository';
+import {approveDirDraft,generateDirDraft,getDirReview} from '@/lib/design/dir-repository';
+import {POST as intakePost} from '@/app/api/projects/[projectId]/intake/route';
+import {POST as messagePost} from '@/app/api/projects/[projectId]/design/messages/route';
+import {POST as summaryPost} from '@/app/api/projects/[projectId]/design/summary/route';
+import {QUESTIONS} from '@/lib/intake/protocol';
 import {acceptStorySet,getStorySet} from '@/lib/design/stories';
 import {authorizeImplementation} from '@/lib/design/implementation-consent';
 import {listDesignVersions,reviseDesign} from '@/lib/design/versions';
@@ -20,12 +24,33 @@ const FIELDS:Record<string,string>={problem_statement:'Patients cannot book outs
  must_have_features:'Online booking for patients\nReceptionist schedule view - so that rescheduling takes one click',out_of_scope:'Payments',
  constraints:'Hosted in the EU',open_questions:'None'};
 
-async function approveRound(fields=FIELDS){
- for(const k of SUMMARY_FIELD_KEYS)await confirmSummaryField(P,k,fields[k]);
- await approveDesignSummary(P);await generateDirDraft(P);
- const draft=await getDirDraft(P);await approveDirDraft(P,draft!.content);
+// WP-03 (NASI DIR v2.2 R-08): a DIR is approved only when the smoke test passes, which needs the fixed-question intake
+// record, so full rounds go through the intake routes. Answers reproduce FIELDS word for word in the six summary fields.
+const ANSWERS:Record<string,string|null>={q01_original_description:'We run a dental clinic.',q02_problem:FIELDS.problem_statement,
+ q02a_current_process:'Patients phone the front desk.',q03_users:FIELDS.users_personas,q03a_permissions:'Patients change only their own bookings.',
+ q04_must_haves:FIELDS.must_have_features,q04a_outcome_criteria:'Half of bookings are made online.',q05_out_of_scope:FIELDS.out_of_scope,
+ q06_tech_stack:FIELDS.constraints,q07_integrations:'Email',q08_data:'Booking time and patient name',q08a_scale:'One clinic, 50 bookings a day',
+ q09_privacy:'GDPR',q10_limits:'Budget 0 for the pilot',q11_open_questions:null};
+const ctx={params:Promise.resolve({projectId:P})};
+const post=(body:unknown)=>new Request('http://localhost/x',{method:'POST',body:JSON.stringify(body)});
+const intakeCall=async(body:unknown)=>{const r=await intakePost(post(body),ctx);expect(r.status).toBe(200);};
+async function approveRound(mustHave?:string){
+ if(mustHave){await intakeCall({action:'change',question_id:'q04_must_haves',text:mustHave});await intakeCall({action:'confirm',question_id:'q04_must_haves'});}
+ else{
+  for(const q of QUESTIONS){
+   const a=ANSWERS[q.id];
+   if(a===null){await intakeCall({action:'none',question_id:q.id});continue;}
+   expect((await messagePost(post({message:a,question_id:q.id}),ctx)).status).toBe(200);
+   await intakeCall({action:'next',question_id:q.id});
+  }
+  for(const q of QUESTIONS)await intakeCall({action:'confirm',question_id:q.id});
+ }
+ expect((await summaryPost(post({action:'approve'}),ctx)).status).toBe(200);
+ await generateDirDraft(P);
+ const rv=(await getDirReview(P))!;expect(rv.smoke.pass).toBe(true);
+ await approveDirDraft(P,rv.draft.content,rv.sha256);
  const set=await getStorySet(P);await acceptStorySet(P,set.stories);
- return {content:draft!.content,consent:(await authorizeImplementation(P,draft!.content)).consent};
+ return {content:rv.draft.content,consent:(await authorizeImplementation(P,rv.draft.content)).consent};
 }
 
 describe.skipIf(!url)('Design iterations and NWS job handoff (real PostgreSQL, app role)',()=>{
@@ -73,8 +98,13 @@ describe.skipIf(!url)('Design iterations and NWS job handoff (real PostgreSQL, a
   const cleared=await confirmSummaryField(P,'open_questions',null);
   expect(cleared.open_questions.customer_confirmed).toBeNull();
   const [m]=await appendDesignMessage(P,'customer','Before approval',false) as {id:string}[];
-  await approveRound();
+  for(const k of SUMMARY_FIELD_KEYS)await confirmSummaryField(P,k,FIELDS[k]);
+  await approveDesignSummary(P);const legacy=await generateDirDraft(P);
   await expect(reviseDesignMessage(P,m.id,{action:'edit',content:'after'})).rejects.toThrow('DESIGN_DISCUSSION_CLOSED');
+  // WP-03: a legacy design chat has no fixed-question record, so its DIR fails the smoke test (SM01) and cannot be approved.
+  const rv=(await getDirReview(P))!;
+  expect(rv.smoke.rules.find(r=>r.id==='SM01')!.result).toBe('FAIL');
+  await expect(approveDirDraft(P,legacy.content,rv.sha256)).rejects.toThrow('DIR_SMOKE_TEST_FAILED');
  });
  it('DC-03: Revise archives v1 unchanged, voids its consent, reopens the chat; v2 approval needs a new consent',async()=>{
   await expect(reviseDesign(P)).rejects.toThrow('NOTHING_TO_REVISE');
@@ -87,7 +117,7 @@ describe.skipIf(!url)('Design iterations and NWS job handoff (real PostgreSQL, a
   expect((await admin.query('SELECT count(*)::int n FROM dir_drafts')).rows[0].n).toBe(0);
   expect((await admin.query('SELECT status FROM story_sets WHERE project_id=$1',[P])).rows[0].status).toBe('AI_DRAFT');
   expect((await getSummaryFields(P)).problem_statement.customer_confirmed).toBe(FIELDS.problem_statement); // starting point kept
-  const v2=await approveRound({...FIELDS,must_have_features:FIELDS.must_have_features+'\nReminder the day before'});
+  const v2=await approveRound(FIELDS.must_have_features+'\nReminder the day before');
   expect(v2.consent.id).not.toBe(v1.consent.id);
   const {currentVersion,versions:raw}=await listDesignVersions(P);
   const versions=raw as unknown as {dir:{content:unknown};stories:{status:string}}[];

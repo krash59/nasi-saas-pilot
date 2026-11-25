@@ -20,6 +20,8 @@ function walkthrough(): IntakeEvent[] {
     q07_integrations: "Helpdesk, Slack or Telegram, Google Sheets.", q08_data: "Log timestamp, category, urgency, sentiment.",
     q09_privacy: "Ticket data must not train public models.", q10_limits: "Prototype in 2-3 weeks; milestone delivery.",
     q11_open_questions: "* Should drafts use live order status?\n* One model or two?",
+    q02a_current_process: "Agents read each ticket and tag it by hand.", q03a_permissions: "Agents tag tickets; team leads change routing rules.",
+    q04a_outcome_criteria: "Tagging time per ticket halves.", q08a_scale: "About 2,000 tickets a day.",
   };
   const out: IntakeEvent[] = [];
   QUESTION_IDS.forEach((q, i) => { out.push(answer(q, `m${i + 1}`, t[q])); out.push(next(q)); });
@@ -81,7 +83,7 @@ describe("intake projection (deterministic)", () => {
     evs.push(ev({ event_type: "MessageMoved", message_id: "c", question_id: "q03_users" }));
     const w = projectIntake(evs);
     expect(w.questions[1].state).toBe("empty");
-    expect(w.questions[2].answers[0].text).toBe("the problem");
+    expect(w.questions.find((q) => q.id === "q03_users")!.answers[0].text).toBe("the problem");
   });
 
   it("C08/C09: editing or withdrawing a confirmed answer marks it NEEDS_RECHECK; withdrawn text disappears", () => {
@@ -92,7 +94,7 @@ describe("intake projection (deterministic)", () => {
     expect(v.gate.issues).toContainEqual({ code: "NEEDS_RECHECK", ref: "q02_problem" });
     evs.push(confirm("q02_problem"));
     expect(projectIntake(evs).gate.pass).toBe(true);
-    evs.push(ev({ event_type: "AnswerWithdrawn", message_id: "m3" }));
+    evs.push(ev({ event_type: "AnswerWithdrawn", message_id: `m${QUESTION_IDS.indexOf("q03_users") + 1}` }));
     v = projectIntake(evs);
     expect(JSON.stringify(renderSummaryFields(v))).not.toContain("Support agents (daily)");
     expect(v.gate.issues).toContainEqual({ code: "FIELD_EMPTY", ref: "q03_users" });
