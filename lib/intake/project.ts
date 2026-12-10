@@ -1,4 +1,4 @@
-import { QUESTIONS, QUESTION_IDS, questionById } from "@/lib/intake/protocol";
+import { DIR_SECTION_OF, QUESTIONS, QUESTION_IDS, questionById } from "@/lib/intake/protocol";
 import { SUMMARY_FIELD_KEYS, type SummaryFieldKey } from "@/lib/design/summary-fields";
 
 /**
@@ -175,9 +175,11 @@ export function renderSummaryFields(view: IntakeView): Record<SummaryFieldKey, s
 
 /** Extra DIR sections (fixed templates, customer's words only) with provenance (R11, R13, R15). */
 export function renderDirExtras(view: IntakeView): { key: string; title: string; content: string; sources: string[] }[] {
-  const orig = view.questions.find((x) => x.id === "q01_original_description")!;
   const settled = view.open_items.filter((i) => i.status === "SETTLED");
-  const out = [{ key: "original_description", title: "Original description (customer's own words)", content: body(orig), sources: orig.answers.map((a) => a.source) }];
+  // One section per field-null question, in protocol order (original description first; WP-03 adds four).
+  const out = view.questions.filter((x) => x.field === null).map((x) => ({
+    key: DIR_SECTION_OF[x.id].key, title: DIR_SECTION_OF[x.id].title, content: body(x), sources: x.answers.map((a) => a.source),
+  }));
   if (settled.length) {
     out.push({
       key: "decisions", title: "Decisions (customer's own words)",
